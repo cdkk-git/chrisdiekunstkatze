@@ -1,0 +1,511 @@
+================================================================================
+ CHRES' CASTLE  -  THREE-FILE BUILD  -  FULL DOCUMENTATION
+ sprites.snp / snes.js / index.html : format, decompress, recompress, workflow
+================================================================================
+
+TABLE OF CONTENTS
+  1.  What is in the package
+  2.  How the page loads its sprites (runtime flow)
+  3.  The .snp file format (byte-level specification)
+  4.  Current contents of sprites.snp
+  5.  Requirements
+  6.  DECOMPRESS: extracting sprites from sprites.snp
+  7.  RECOMPRESS: rebuilding sprites.snp
+  8.  Tag reference: data-snes, data-snes-done, data-nosnes
+  9.  Common tasks (change an image, add an image, change the icons)
+ 10.  Testing locally
+ 11.  What is NOT in the .snp (limits and design notes)
+ 12.  Troubleshooting
+ 13.  Colour notes (the grey build)
+ 14.  Deployment notes
+
+
+--------------------------------------------------------------------------------
+1.  WHAT IS IN THE PACKAGE
+--------------------------------------------------------------------------------
+
+DEPLOY FILES (folder  site/ )   - exactly three files, upload these:
+
+  index.html     The page. HTML 4.01 Transitional, table layout. Contains the
+                 CSS, the Andrew font (base64 @font-face), the cursors, and
+                 every image as an inline data: URI. Those inline images are
+                 the FALLBACK; the page looks right even if the .snp is missing.
+  sprites.snp    The sprite pack: 16 images in SNES-style 4-bits-per-pixel
+                 planar tiles with 15-bit (BGR555) palettes. 69,224 bytes.
+  snes.js        Small decoder (ES3/ES5 syntax, so old browsers skip it
+                 harmlessly). Downloads sprites.snp, decodes it onto a canvas,
+                 and swaps the result into the page.
+
+BUILD TOOLS (folder  tools/ )   - NOT deployed, keep them with your source:
+
+  pack.py        Builds sprites.snp. Configured for the single-page build
+                 (PAGES = ["index.html"], EXTRA = []). Needs Python 3 + Pillow.
+  unpack.py      Decodes every sprite in a .snp back to PNG files.
+                 Imports pack.py, so keep the two together.
+
+pack.py also writes sprites_manifest.txt (a human-readable list of what it
+packed). It is a by-product, not part of the deploy.
+
+
+--------------------------------------------------------------------------------
+2.  HOW THE PAGE LOADS ITS SPRITES (RUNTIME FLOW)
+--------------------------------------------------------------------------------
+
+  1. The browser renders index.html. Every <img> already has a working
+     src="data:image/png;base64,..." so the page is complete immediately.
+  2. snes.js runs. If the browser lacks Uint8Array, XMLHttpRequest or <canvas>,
+     it exits silently and nothing changes.
+  3. snes.js requests "sprites.snp" (same folder as index.html) as an
+     ArrayBuffer.
+  4. It parses the table of contents (section 3) into a name -> entry map.
+  5. For each <img data-snes="NAME"> it decodes sprite NAME pixel by pixel into
+     a canvas, calls canvas.toDataURL("image/png"), and assigns the result to
+     img.src. The attribute data-snes-done="1" is then added so the image is
+     never swapped twice.
+  6. For each <link data-snes="NAME"> (the favicon and the apple-touch-icon)
+     it does the same and assigns the data URL to link.href.
+  7. Any error at any step is caught and ignored; the original image stays.
+
+So: the .snp is an enhancement layer. Visually the result is the same picture,
+re-quantised to the SNES palette limits (see section 3, "Lossy vs exact").
+
+
+--------------------------------------------------------------------------------
+3.  THE .SNP FILE FORMAT (BYTE-LEVEL SPECIFICATION)
+--------------------------------------------------------------------------------
+
+All multi-byte integers are LITTLE-ENDIAN.
+
+3.1  File header (8 bytes)
+
+  offset  size  meaning
+  0       4     magic "SNSP"  (bytes 53 4E 53 50)
+  4       1     format version (currently 2)
+  5       1     bits per pixel (currently 4)
+  6       2     u16  N = number of sprites
+
+3.2  Table of contents: N entries of 32 bytes, starting at offset 8
+
+  entry offset  size  meaning
+  0             16    name, ASCII, padded with NUL (00) bytes
+  16            2     u16  width in pixels
+  18            2     u16  height in pixels
+  20            2     u16  flags
+                        bit 0 = 1: colour 0 is OPAQUE (image has no
+                                   transparency at all)
+                        bit 1 = 1: ALPHA TABLES are present (image has
+                                   semi-transparent, anti-aliased edges)
+  22            2     u16  P = number of palettes (0 or 1 both mean one
+                        palette; treat 0 as 1)
+  24            4     u32  data offset, measured from the start of the file
+  28            4     u32  data size in bytes
+
+3.3  Data block of one sprite, in this exact order
+
+  a) Palettes:   P x 32 bytes.
+                 Each palette is 16 colours x u16, format BGR555:
+                     bit 15      unused
+                     bits 14-10  blue   (0-31)
+                     bits  9-5   green  (0-31)
+                     bits  4-0   red    (0-31)
+                 To get 8-bit channels:  v8 = (v5 << 3) | (v5 >> 2)
+
+  b) Alpha tables:  P x 16 bytes, ONLY if flags bit 1 is set.
+                 One byte (0-255) of alpha per palette entry.
+
+  c) Tile palette map:  T bytes, ONLY if P > 1.
+                 T = ceil(width/8) * ceil(height/8). One byte per 8x8 tile,
+                 row-major, giving which palette (0..P-1) that tile uses.
+
+  d) Tiles:  T x 32 bytes, row-major (left to right, then top to bottom).
+                 Each tile is SNES 4bpp planar:
+                   bytes  0-15: for rows 0..7, a pair [bitplane0, bitplane1]
+                   bytes 16-31: for rows 0..7, a pair [bitplane2, bitplane3]
+                 Within a byte, bit 7 is the LEFTMOST pixel of the row.
+                 A pixel's colour index (0-15) is:
+                     bp0 | bp1<<1 | bp2<<2 | bp3<<3
+                 Edge tiles that overhang the image are padded with index 0.
+
+3.4  Reconstructing one pixel (x, y) of a sprite
+
+  tile_index = (y >> 3) * tiles_wide + (x >> 3)
+  palette    = tile_palette_map[tile_index]   (0 if P == 1)
+  index      = 4-bit value from the tile, row (y & 7), bit (7 - (x & 7))
+  colour     = palettes[palette][index]       (convert BGR555 -> RGB888)
+  alpha      = alpha_table[palette][index]    if flags bit 1 is set
+               else 0   if index == 0 and flags bit 0 is clear
+               else 255
+
+3.5  Transparency rule
+
+  If the source image has ANY transparency, palette entry 0 of every palette
+  is reserved as the transparent colour, which leaves 15 usable colours per
+  palette. Fully opaque images get all 16.
+
+3.6  Lossy vs exact
+
+  - Colours are reduced from 24-bit to 15-bit (the low 3 bits per channel are
+    dropped). This alone is invisible on this site's flat pixel art.
+  - Alpha is reduced to 5 bits.
+  - A sprite may use up to 8 palettes (one per 8x8 tile, SNES style), each
+    with at most 16 colours. If the image's tiles can be grouped into <= 8
+    palettes the conversion is "exact" (error 0.00). If not, pack.py reduces
+    the colours until it fits and the manifest marks the sprite LOSSY with an
+    average colour error. In the current build, favicon.png is the only lossy
+    sprite (average error 2.90).
+
+3.7  Sprite names
+
+  Name = "s" + the first 7 hex digits of the SHA-1 of the SOURCE PNG FILE BYTES
+  (example: s10e29ca). Sprites that start from a standalone file in EXTRA, the
+  *_ref.png glob, or the command line use the file name without extension
+  (cut to 16 characters) instead, except for favicon.png and
+  apple-touch-icon.png, which use hash names.
+  Identical source images share one sprite (deduplicated by SHA-1).
+  IMPORTANT: because the name is a hash of the source bytes, changing a source
+  image by even one byte gives it a NEW name (section 9).
+
+
+--------------------------------------------------------------------------------
+4.  CURRENT CONTENTS OF sprites.snp
+--------------------------------------------------------------------------------
+
+16 sprites, 69,224 bytes.  "Used" shows how the page references each one.
+
+  name       size     pal  how it is used
+  ---------  -------  ---  --------------------------------------------------
+  scbca121   128x85   1    <img data-snes>  mascot / header art
+  sd11dd59   16x16    1    <img data-snes>  small icon
+  sab0818e   16x16    1    <img data-snes>  small icon
+  s420f565   16x16    1    <img data-snes>  small icon (used twice)
+  sf1598ab   402x26   1    <img data-snes>  heading image "NEW OFFICIAL PAGE..."
+  s6d24f59   644x26   1    <img data-snes>  heading image "Site Update Log..."
+  s1744b52   412x26   1    <img data-snes>  heading image "Welcome to..."
+  s9a08c69   4x10     1    <img data-snes>  "!" glyph (used twice)
+  s066800a   430x26   1    <img data-snes>  heading image "Compatibility..."
+  s9d0bf6a   202x26   1    <img data-snes>  heading image "Current Quote"
+  s5fe3f16   30x30    1    CSS cursor (--c1)  packed, NOT swapped at runtime
+  s56d1b28   60x60    1    CSS cursor (--c2)  packed, NOT swapped at runtime
+  s20ceedc   45x45    1    CSS cursor (--c1)  packed, NOT swapped at runtime
+  s1ce7316   90x90    1    CSS cursor (--c2)  packed, NOT swapped at runtime
+  s10e29ca   32x32    8    <link rel="icon" data-snes>        (lossy, 2.90)
+  sfaa3c93   192x192  8    <link rel="apple-touch-icon" data-snes>
+
+The authoritative list is always sprites_manifest.txt, which pack.py rewrites
+on every run, or run unpack.py (section 6) to see names and sizes.
+
+NOT packed on purpose: the 4 animated GIFs in the page (they carry the
+attribute data-nosnes, see section 8), because a .snp stores single frames.
+
+
+--------------------------------------------------------------------------------
+5.  REQUIREMENTS
+--------------------------------------------------------------------------------
+
+To VIEW the site:   any browser. Modern browsers use the .snp; old ones
+                    (IE4/IE8/NetFront) ignore snes.js and use the inline images.
+To BUILD / UNPACK:  Python 3.6+ and Pillow
+                        pip install pillow
+                    No other packages are needed.
+
+
+--------------------------------------------------------------------------------
+6.  DECOMPRESS: EXTRACTING SPRITES FROM sprites.snp
+--------------------------------------------------------------------------------
+
+6.1  With unpack.py (recommended)
+
+  Keep unpack.py and pack.py in the same folder, then:
+
+      python3 unpack.py sprites.snp unpacked
+
+  Arguments are optional: the defaults are "sprites.snp" and a folder named
+  "unpacked". The result is one RGBA PNG per sprite, named after the sprite
+  (unpacked/s10e29ca.png, ...). The script prints "name width height" for each.
+
+  The extracted PNGs are what the browser would show after decoding, i.e. they
+  already include the 15-bit colour reduction.
+
+6.2  What unpack.py does (so you can adapt it)
+
+      import sys, os
+      from PIL import Image
+      import pack                       # pack.py next to this file
+      snp = sys.argv[1] if len(sys.argv) > 1 else "sprites.snp"
+      out = sys.argv[2] if len(sys.argv) > 2 else "unpacked"
+      os.makedirs(out, exist_ok=True)
+      for name, (w, h, rgba) in pack.decode(open(snp, "rb").read()).items():
+          im = Image.new("RGBA", (w, h)); im.putdata(rgba)
+          im.save(os.path.join(out, name + ".png"))
+
+  pack.decode(blob) returns { name: (width, height, [ (r,g,b,a), ... ]) } with
+  the pixels in row-major order. It is the Python twin of the decoder in
+  snes.js.
+
+6.3  Checking a pack against its sources
+
+      python3 pack.py --verify
+
+  This rebuilds the pack, decodes it, and prints, per sprite, the largest RGB
+  difference and the largest alpha difference against the source image.
+  Exact sprites show tiny differences (the dropped low bits, up to ~21 summed
+  over R+G+B); sprites flagged LOSSY in the manifest show larger ones.
+  (To verify without touching index.html, add --no-html.)
+
+6.4  In the browser
+
+  The same decode happens in snes.js on every page load; nothing to run.
+
+
+--------------------------------------------------------------------------------
+7.  RECOMPRESS: REBUILDING sprites.snp
+--------------------------------------------------------------------------------
+
+7.1  Folder layout for a build
+
+  Put these side by side in one folder (pack.py works relative to ITS OWN
+  folder, not the folder you run it from):
+
+      index.html              the page, with inline data: images
+      pack.py                 the tool
+      favicon.png             source of the favicon sprite        (see 7.5)
+      apple-touch-icon.png    source of the touch-icon sprite     (see 7.5)
+
+  snes.js is not needed to build, only to run the site.
+
+7.2  Command
+
+      python3 pack.py
+
+  What it does, in order:
+   1. Opens each file listed in PAGES (here: index.html).
+   2. For every <img> whose src is an inline PNG/GIF data: URI, it decodes the
+      image, adds it to the pack, and - if the tag does NOT already have a
+      data-snes attribute - writes data-snes="NAME" into the tag.
+      Tags marked data-nosnes are skipped.
+   3. Packs the CSS cursor images found in the --c1 / --c2 variables.
+   4. Packs the files in ICONS (favicon.png, apple-touch-icon.png), the files
+      in EXTRA, every *_ref.png in the folder, and any file names you pass on
+      the command line.
+   5. Converts each unique image to tiles + palettes and writes sprites.snp and
+      sprites_manifest.txt.
+   6. Saves the updated index.html (only if a tag changed).
+
+7.3  Options
+
+      python3 pack.py                  build; tag HTML; write .snp + manifest
+      python3 pack.py --no-html        build, but do not modify index.html
+      python3 pack.py --verify         build, then decode and report errors
+      python3 pack.py extra.png        also pack extra.png (any number of files);
+                                       its sprite name is "extra"
+      Options can be combined, e.g.  python3 pack.py --no-html --verify
+
+7.4  Configuration constants (top of pack.py)
+
+      PAGES = ["index.html"]         pages scanned for inline images/cursors
+      ICONS = ["favicon.png", "apple-touch-icon.png"]
+      EXTRA = []                     more standalone files to always pack
+      MAX_PALETTES = 8               palettes per sprite (SNES limit is 8)
+
+  The original multi-page project used
+      PAGES = ["index.html", "about.html", "lionsgate.html", "template.html"]
+      EXTRA = ["ffix_pix_ico_stack.png"]
+  and packed every *_ref.png it found. The three-file build narrows this to
+  index.html only; restore those lines if you add pages back.
+
+7.5  The two icon files
+
+  The deploy folder has no favicon.png or apple-touch-icon.png (they live only
+  inside the .snp). To rebuild you need them as PNGs again. Either:
+    - use your original/source PNGs, or
+    - extract them: run unpack.py and copy sprites s10e29ca.png -> favicon.png
+      and sfaa3c93.png -> apple-touch-icon.png.
+  If neither file exists, pack.py silently skips it and the icons are missing
+  from the new pack.
+
+  WARNING: extracted icons are not byte-identical to the originals, so their
+  sprite names change on rebuild (tested: s10e29ca became s5667a13 and
+  sfaa3c93 became s7c0780e). After any rebuild that touches the icons, open
+  sprites_manifest.txt, find the new names next to "favicon.png" and
+  "apple-touch-icon.png", and update the two <link ... data-snes="..."> tags
+  in index.html to match. (pack.py does not edit <link> tags.)
+
+7.6  After building
+
+  Copy the new sprites.snp (and index.html if it changed) into the deploy
+  folder. Check sprites_manifest.txt for any sprite marked LOSSY with a larger
+  error than you expect.
+
+7.7  Stale names: the one trap in the workflow
+
+  pack.py adds data-snes only to <img> tags that do not have one yet. If you
+  change an inline image, its hash and therefore its sprite name change, but the
+  old data-snes="..." stays in the tag. The tag then points at a name that no
+  longer exists in the new pack: nothing breaks (the inline image is shown) but
+  the new sprite is never used.
+
+  Fix: remove the old data-snes attributes from the <img> tags, then run
+  pack.py again so it re-tags them. A quick check afterwards: every name in a
+  data-snes attribute of index.html must appear in sprites_manifest.txt.
+  (This was done for the current build; all 12 references resolve.)
+
+
+--------------------------------------------------------------------------------
+8.  TAG REFERENCE
+--------------------------------------------------------------------------------
+
+  data-snes="NAME"      On <img> or <link>. Replace this element's image with
+                        sprite NAME from sprites.snp at load time.
+  data-snes-done="1"    Added by snes.js after a successful swap. Do not write
+                        it by hand.
+  data-nosnes="1"       On <img>. Tells pack.py to skip this image. Use it for
+                        animated GIFs: the pack stores one still frame, so
+                        swapping would kill the animation.
+
+  Example (an <img> that will be swapped):
+
+      <img src="data:image/png;base64,..." width="16" height="16" alt=""
+           data-snes="sd11dd59">
+
+  Example (the favicon; there is no href until the script sets it):
+
+      <link rel="icon" type="image/png" sizes="32x32" data-snes="s10e29ca">
+
+
+--------------------------------------------------------------------------------
+9.  COMMON TASKS
+--------------------------------------------------------------------------------
+
+9.1  Change an existing image
+  1. Replace its base64 data: URI in index.html with the new PNG.
+  2. Delete that <img>'s data-snes="..." attribute (section 7.7).
+  3. python3 pack.py
+  4. Copy index.html and sprites.snp to the deploy folder.
+
+9.2  Add a new image
+  Easiest: paste it into index.html as an inline <img src="data:image/png;
+  base64,..."> and run python3 pack.py; the tag is labelled automatically.
+  Standalone-file route:  python3 pack.py logo.png  creates sprite "logo"; then
+  write   <img src="(inline fallback data URI)" data-snes="logo">  yourself.
+  Always keep an inline fallback in src.
+
+9.3  Keep an image out of the pack
+  Add data-nosnes="1" to the <img>.
+
+9.4  Change the favicon or touch icon
+  Put the new PNG at favicon.png or apple-touch-icon.png next to pack.py, run
+  python3 pack.py, read the new names in sprites_manifest.txt, and update the
+  two <link data-snes="..."> tags (section 7.5).
+
+9.5  Shrink or grow the pack
+  The pack size is the sum of the sprites. Biggest entries right now:
+  sfaa3c93 (192x192 touch icon, 19,264 B), s6d24f59 (644x26 heading, 10,400 B).
+
+
+--------------------------------------------------------------------------------
+10.  TESTING LOCALLY
+--------------------------------------------------------------------------------
+
+  Do NOT just double-click index.html and expect the .snp to load: most
+  browsers block XMLHttpRequest from file:// URLs, so snes.js falls back
+  silently and you only see the inline images. Serve the folder instead:
+
+      cd site
+      python3 -m http.server 8000
+      # open  http://localhost:8000/
+
+  To confirm the swap happened: open the browser dev tools console and run
+
+      document.querySelectorAll('img[data-snes-done]').length
+
+  The number should equal the count of <img data-snes> tags (12 in this build,
+  which use 10 distinct sprites because two are used twice).
+  The favicon appears in the tab once snes.js has set the <link> href.
+
+
+--------------------------------------------------------------------------------
+11.  WHAT IS NOT IN THE .SNP (LIMITS AND DESIGN NOTES)
+--------------------------------------------------------------------------------
+
+  - Fonts: the Andrew regular/bold fonts are inline base64 @font-face rules in
+    index.html. The .snp is an image format and fonts must exist at CSS parse
+    time, before any script runs, so they are deliberately not packed.
+  - Cursors: the four cursor images are packed (s5fe3f16, s56d1b28, s20ceedc,
+    s1ce7316) but snes.js only swaps <img> and <link> elements. The page keeps
+    using the inline cursor data URIs. Packing them keeps the archive
+    complete; swapping them would need extra code in snes.js.
+  - Animated GIFs: skipped (data-nosnes); a sprite is a single still image.
+  - Fallbacks: every swapped image still has its full inline PNG in index.html.
+    The .snp therefore does not make index.html smaller; its purpose is the
+    SNES-format single-file asset store and the 15-bit palette look, with the
+    inline copies as the safety net for old browsers.
+  - Maximum 8 palettes x 16 colours per sprite; busier images become lossy.
+  - Sprite names are content hashes; see 3.7 and 7.7.
+  - The favicon and touch icon have no static fallback. If scripts are disabled
+    or the .snp fails to load, the browser shows its default icon. To add a
+    static fallback, give each <link> an inline href="data:image/png;base64,..."
+    (the script will override it with the sprite).
+  - snes.js uses ES3/ES5 only on purpose so IE4/IE8/NetFront ignore it safely.
+
+
+--------------------------------------------------------------------------------
+12.  TROUBLESHOOTING
+--------------------------------------------------------------------------------
+
+  The images look right but the .snp seems unused.
+      Probably opened via file://. Serve over HTTP (section 10).
+  Some image never switches to the sprite.
+      Its data-snes name is missing from the pack (stale name). Compare the
+      attribute with sprites_manifest.txt (section 7.7).
+  No favicon.
+      Scripts disabled, .snp not loading, or the <link> name is stale/wrong.
+  Icons missing after a rebuild.
+      favicon.png / apple-touch-icon.png were not next to pack.py (7.5), or
+      the <link> names were not updated after the rebuild.
+  ModuleNotFoundError: PIL.
+      pip install pillow
+  unpack.py: ModuleNotFoundError: pack.
+      pack.py must be in the same folder as unpack.py.
+  An image looks slightly different in colour.
+      Expected: 15-bit colour. A LOSSY sprite (manifest) may show more change.
+  An animated GIF stopped moving.
+      It was swapped to a still frame. Add data-nosnes="1" to its <img>,
+      remove its data-snes attribute and rebuild.
+  Pack loads but a sprite is garbled.
+      The .snp does not match the index.html names, or the file was truncated
+      in transfer. Re-upload sprites.snp in binary mode (sizes should match:
+      69,224 bytes for the current build).
+
+
+--------------------------------------------------------------------------------
+13.  COLOUR NOTES (THE GREY BUILD)
+--------------------------------------------------------------------------------
+
+  This build is the grey recolour of the original green site. Every green CSS
+  colour was replaced by a grey of equal brightness (for example #1f3620 ->
+  #2d2d2d, #4a6b1f -> #585858, #b9c99a -> #bfbfbf) and every green pixel in the
+  images was desaturated the same way. Creams, golds and browns were left as
+  they were. The pack was rebuilt afterwards so the sprites match.
+  To change the grey tone later, edit the grey values in the <style> block and
+  the theme-color meta tag of index.html; images only need re-doing if you want
+  the artwork itself recoloured.
+
+
+--------------------------------------------------------------------------------
+14.  DEPLOYMENT NOTES
+--------------------------------------------------------------------------------
+
+  - Upload index.html, sprites.snp and snes.js to the same folder. The script
+    looks for "sprites.snp" relative to the page.
+  - The server may serve .snp as application/octet-stream; that is fine, the
+    loader reads raw bytes and ignores the content type.
+  - GitHub Pages with a custom domain needs a CNAME file in the repo, and a
+    .nojekyll file is optional. Neither is part of the three-file build; keep
+    them in the repo if you deploy that way.
+  - Links in the page navigation point to absolute URLs on
+    chrisdiekunstkatze.com, so pages that are not in this build will resolve to
+    the live site.
+
+================================================================================
+ END OF DOCUMENTATION
+================================================================================
