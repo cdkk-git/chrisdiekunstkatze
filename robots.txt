@@ -1,5 +1,0 @@
-User-agent: *
-Disallow: /Recovery/
-Allow: /
-
-Sitemap: https://chrisdiekunstkatze.com/sitemap.xml
